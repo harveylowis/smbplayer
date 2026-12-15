@@ -1,0 +1,317 @@
+package com.harvey.smbplayer
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.work.Constraints
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    private val notifPerm =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(background = Color.Black, surface = Color.Black)) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App() }
+            }
+        }
+    }
+}
+
+@Composable
+fun App() {
+    var tab by remember { mutableIntStateOf(0) }
+    val labels = listOf("Unduhan", "Jaringan", "Setelan")
+    val icons = listOf(Icons.Default.PlayArrow, Icons.Default.Search, Icons.Default.Settings)
+    Scaffold(bottomBar = {
+        NavigationBar {
+            labels.forEachIndexed { i, l ->
+                NavigationBarItem(
+                    selected = tab == i,
+                    onClick = { tab = i },
+                    icon = { Icon(icons[i], l) },
+                    label = { Text(l) }
+                )
+            }
+        }
+    }) { pad ->
+        Box(Modifier.padding(pad).statusBarsPadding()) {
+            when (tab) {
+                0 -> LibraryTab()
+                1 -> NetworkTab(onSetup = { tab = 2 })
+                else -> SettingsTab(onSaved = { tab = 1 })
+            }
+        }
+    }
+}
+
+@Composable
+fun LibraryTab() {
+    val ctx = LocalContext.current
+    val wm = remember { WorkManager.getInstance(ctx) }
+    val works by wm.getWorkInfosByTagFlow("dl").collectAsState(initial = emptyList())
+    var files by remember { mutableStateOf(listOf<Local>()) }
+    var reload by remember { mutableIntStateOf(0) }
+    val doneCount = works.count { it.state == WorkInfo.State.SUCCEEDED }
+
+    LaunchedEffect(doneCount, reload) {
+        files = withContext(Dispatchers.IO) { Store.listLocal(ctx) }
+    }
+
+    val active = works.filter {
+        it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED
+    }
+    val failed = works.filter { it.state == WorkInfo.State.FAILED }
+
+    fun nameOf(w: WorkInfo): String =
+        w.tags.firstOrNull { it.startsWith("n:") }?.removePrefix("n:") ?: "video"
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (active.isNotEmpty()) {
+            item { Text("Sedang diunduh", style = MaterialTheme.typography.titleMedium) }
+            items(active, key = { it.id.toString() }) { w ->
+                Column {
+                    val waiting = w.state != WorkInfo.State.RUNNING
+                    Text(nameOf(w) + if (waiting) " (menunggu Wi-Fi)" else "", maxLines = 2)
+                    val p = w.progress.getInt("p", 0)
+                    LinearProgressIndicator(
+                        progress = { p / 100f },
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                    )
+                    TextButton(onClick = { wm.cancelWorkById(w.id) }) { Text("Batal") }
+                }
+            }
+        }
+        if (failed.isNotEmpty()) {
+            item {
+                Column {
+                    failed.forEach { w ->
+                        Text("Gagal: ${nameOf(w)} — ${w.outputData.getString("err") ?: "?"}")
+                    }
+                    TextButton(onClick = { wm.pruneWork() }) { Text("Bersihkan") }
+                }
+            }
+        }
+        item { Text("Tersimpan di HP", style = MaterialTheme.typography.titleMedium) }
+        if (files.isEmpty()) {
+            item { Text("Belum ada video. Buka tab Jaringan untuk mengunduh dari PC.") }
+        }
+        items(files, key = { it.id }) { f ->
+            Row(
+                Modifier.fillMaxWidth().clickable {
+                    ctx.startActivity(Intent(ctx, PlayerActivity::class.java).setData(f.uri))
+                },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(f.name, maxLines = 2)
+                    Text(Store.formatSize(f.size), style = MaterialTheme.typography.bodySmall)
+                }
+                IconButton(onClick = { Store.delete(ctx, f); reload++ }) {
+                    Icon(Icons.Default.Delete, "Hapus")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NetworkTab(onSetup: () -> Unit) {
+    val ctx = LocalContext.current
+    val cfg = remember { Cfg.load(ctx) }
+    if (!cfg.isValid()) {
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Isi dulu alamat PC dan nama folder share di tab Setelan.")
+            Button(onClick = onSetup) { Text("Buka Setelan") }
+        }
+    } else {
+        Browser(cfg)
+    }
+}
+
+@Composable
+fun Browser(cfg: Cfg) {
+    val ctx = LocalContext.current
+    var stack by remember { mutableStateOf(listOf<String>()) }
+    var entries by remember { mutableStateOf(listOf<SmbItem>()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var retry by remember { mutableIntStateOf(0) }
+    val path = stack.joinToString("\\")
+
+    LaunchedEffect(path, retry) {
+        loading = true
+        error = null
+        try {
+            entries = withContext(Dispatchers.IO) { SmbSession(cfg).use { it.list(path) } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: e.toString()
+            entries = emptyList()
+        }
+        loading = false
+    }
+    BackHandler(enabled = stack.isNotEmpty()) { stack = stack.dropLast(1) }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (stack.isNotEmpty()) {
+                TextButton(onClick = { stack = stack.dropLast(1) }) { Text("⬆ Naik") }
+            }
+            Text(
+                "\\\\${cfg.host}\\${cfg.share}\\$path",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 2
+            )
+            TextButton(onClick = { retry++ }) { Text("Muat ulang") }
+        }
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        error?.let { Text("Gagal terhubung: $it", color = MaterialTheme.colorScheme.error) }
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(entries, key = { it.name }) { item ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clickable(enabled = item.isDir) { stack = stack + item.name }
+                        .padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(if (item.isDir) "📁" else "🎬", Modifier.padding(end = 12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(item.name, maxLines = 2)
+                        if (!item.isDir) Text(Store.formatSize(item.size), style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (!item.isDir) {
+                        Button(onClick = {
+                            val full = (stack + item.name).joinToString("\\")
+                            val req = OneTimeWorkRequestBuilder<DownloadWorker>()
+                                .setInputData(workDataOf("path" to full, "name" to item.name, "size" to item.size))
+                                .setConstraints(
+                                    Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build()
+                                )
+                                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                                .addTag("dl")
+                                .addTag("n:${item.name}")
+                                .build()
+                            WorkManager.getInstance(ctx).enqueue(req)
+                            Toast.makeText(ctx, "Mulai mengunduh: ${item.name}", Toast.LENGTH_SHORT).show()
+                        }) { Text("Unduh") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsTab(onSaved: () -> Unit) {
+    val ctx = LocalContext.current
+    val c = remember { Cfg.load(ctx) }
+    var host by remember { mutableStateOf(c.host) }
+    var share by remember { mutableStateOf(c.share) }
+    var user by remember { mutableStateOf(c.user) }
+    var pass by remember { mutableStateOf(c.pass) }
+    var domain by remember { mutableStateOf(c.domain) }
+
+    Column(
+        Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("Koneksi ke PC Windows 10", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(
+            host, { host = it }, Modifier.fillMaxWidth(),
+            label = { Text("IP PC (contoh 192.168.1.10)") }, singleLine = true
+        )
+        OutlinedTextField(
+            share, { share = it }, Modifier.fillMaxWidth(),
+            label = { Text("Nama folder share (contoh Video)") }, singleLine = true
+        )
+        OutlinedTextField(
+            user, { user = it }, Modifier.fillMaxWidth(),
+            label = { Text("Username Windows") }, singleLine = true
+        )
+        OutlinedTextField(
+            pass, { pass = it }, Modifier.fillMaxWidth(),
+            label = { Text("Password") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation()
+        )
+        OutlinedTextField(
+            domain, { domain = it }, Modifier.fillMaxWidth(),
+            label = { Text("Domain / workgroup (boleh kosong)") }, singleLine = true
+        )
+        Button(onClick = {
+            Cfg(host.trim(), share.trim().trim('\\', '/'), user.trim(), pass, domain.trim()).save(ctx)
+            onSaved()
+        }) { Text("Simpan") }
+    }
+}
