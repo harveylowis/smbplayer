@@ -1,12 +1,16 @@
 package com.harvey.smbplayer
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -56,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
@@ -81,13 +88,17 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    override fun onResume() {
+        super.onResume()
+        UiBus.tick++
+    }
 }
 
 @Composable
 fun App() {
     var tab by remember { mutableIntStateOf(0) }
-    val labels = listOf("Unduhan", "Jaringan", "Setelan")
-    val icons = listOf(Icons.Default.PlayArrow, Icons.Default.Search, Icons.Default.Settings)
+    val labels = listOf("Unduhan", "Jaringan", "Lokal", "Setelan")
+    val icons = listOf(Icons.Default.PlayArrow, Icons.Default.Search, Icons.Default.Home, Icons.Default.Settings)
     Scaffold(bottomBar = {
         NavigationBar {
             labels.forEachIndexed { i, l ->
@@ -103,7 +114,8 @@ fun App() {
         Box(Modifier.padding(pad).statusBarsPadding()) {
             when (tab) {
                 0 -> LibraryTab()
-                1 -> NetworkTab(onSetup = { tab = 2 })
+                1 -> NetworkTab(onSetup = { tab = 3 })
+                2 -> LocalTab()
                 else -> SettingsTab(onSaved = { tab = 1 })
             }
         }
@@ -161,22 +173,23 @@ fun LibraryTab() {
                 }
             }
         }
+        item { ContinueRow() }
         item { Text("Tersimpan di HP", style = MaterialTheme.typography.titleMedium) }
         if (files.isEmpty()) {
             item { Text("Belum ada video. Buka tab Jaringan untuk mengunduh dari PC.") }
         }
         items(files, key = { it.id }) { f ->
             Row(
-                Modifier.fillMaxWidth().clickable {
-                    ctx.startActivity(Intent(ctx, PlayerActivity::class.java).setData(f.uri))
-                },
+                Modifier.fillMaxWidth().clickable { playUri(ctx, f.uri, f.name) },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.weight(1f)) {
+                Thumb(f.uri)
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(f.name, maxLines = 2)
                     Text(Store.formatSize(f.size), style = MaterialTheme.typography.bodySmall)
+                    ResumeBar(f.uri)
                 }
-                IconButton(onClick = { Store.delete(ctx, f); reload++ }) {
+                IconButton(onClick = { ResumeStore.clear(ctx, f.uri); Store.delete(ctx, f); reload++ }) {
                     Icon(Icons.Default.Delete, "Hapus")
                 }
             }
@@ -313,5 +326,94 @@ fun SettingsTab(onSaved: () -> Unit) {
             Cfg(host.trim(), share.trim().trim('\\', '/'), user.trim(), pass, domain.trim()).save(ctx)
             onSaved()
         }) { Text("Simpan") }
+    }
+}
+
+fun playUri(ctx: Context, uri: Uri, title: String? = null) {
+    ctx.startActivity(
+        Intent(ctx, PlayerActivity::class.java)
+            .setData(uri)
+            .putExtra("title", title)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    )
+}
+
+@Composable
+fun LocalTab() {
+    val ctx = LocalContext.current
+    val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO
+    else Manifest.permission.READ_EXTERNAL_STORAGE
+    var granted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED)
+    }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        granted = it
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (e: Exception) {
+            }
+            playUri(ctx, uri)
+        }
+    }
+    var videos by remember { mutableStateOf(listOf<Local>()) }
+    var query by remember { mutableStateOf("") }
+
+    LaunchedEffect(granted) {
+        if (granted) videos = withContext(Dispatchers.IO) { Store.listAllVideos(ctx) }
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (granted) {
+                OutlinedTextField(
+                    query, { query = it }, Modifier.weight(1f),
+                    label = { Text("Cari video / folder") }, singleLine = true
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            TextButton(onClick = { picker.launch(arrayOf("video/*")) }) { Text("Pilih file") }
+        }
+        if (!granted) {
+            Text(
+                "Beri izin supaya semua video di HP muncul di sini, atau pakai Pilih file untuk memilih satu per satu.",
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+            Button(onClick = { permLauncher.launch(perm) }) { Text("Izinkan akses video") }
+        } else {
+            val shown = remember(videos, query) {
+                val q = query.trim().lowercase()
+                if (q.isEmpty()) videos
+                else videos.filter { it.name.lowercase().contains(q) || it.folder.lowercase().contains(q) }
+            }
+            if (videos.isEmpty()) Text("Tidak ada video ditemukan.", modifier = Modifier.padding(vertical = 8.dp))
+            LazyColumn(Modifier.fillMaxSize()) {
+                item { if (query.isBlank()) ContinueRow() }
+                items(shown, key = { it.id }) { v ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { playUri(ctx, v.uri, v.name) }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Thumb(v.uri)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(v.name, maxLines = 2)
+                            Text(
+                                "${v.folder} · ${Store.formatSize(v.size)} · ${Store.formatDuration(v.durationMs)}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            ResumeBar(v.uri)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
