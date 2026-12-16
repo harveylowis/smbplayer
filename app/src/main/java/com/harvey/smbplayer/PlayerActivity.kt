@@ -1,24 +1,39 @@
 package com.harvey.smbplayer
 
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.format.DateFormat
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -26,20 +41,122 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.ui.PlayerView
+import java.util.Date
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class PlayerActivity : ComponentActivity() {
+    private enum class G { NONE, BRIGHT, VOLUME, SEEK }
+
     private var player: ExoPlayer? = null
     private lateinit var view: PlayerView
-    private lateinit var balanceBtn: TextView
+    private lateinit var bar: LinearLayout
+    private lateinit var speedBtn: TextView
+    private lateinit var unlockBtn: TextView
+    private lateinit var infoTv: TextView
+    private lateinit var gestureLabel: TextView
     private var balance = BalanceProcessor()
+    private var speed = 1f
+    private var locked = false
+
+    // gestur
+    private var g = G.NONE
+    private var brightness = 0.5f
+    private var volF = 0f
+    private var seekStart = 0L
+    private var seekTarget = 0L
+
+    // jam & baterai
+    private var batteryText = ""
+    private var receiverOn = false
+
     private val prefs by lazy { getSharedPreferences("pos", MODE_PRIVATE) }
     private val audioPrefs by lazy { getSharedPreferences("audio", MODE_PRIVATE) }
+    private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+    private val hideUnlock = Runnable {
+        unlockBtn.visibility = View.GONE
+        if (locked) infoTv.visibility = View.GONE
+    }
+    private val hideLabel = Runnable { gestureLabel.visibility = View.GONE }
+
+    // Saat terkunci, tombol Back hanya memunculkan tombol buka kunci
+    private val backCb = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = showUnlock()
+    }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) = loadGains()
+    }
+
+    private val infoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            updateInfo(if (i.action == Intent.ACTION_BATTERY_CHANGED) i else null)
+        }
+    }
+
+    private val detector by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (locked) showUnlock()
+                else if (view.isControllerFullyVisible) view.hideController()
+                else view.showController()
+                return true
+            }
+
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (locked || e1 == null) return false
+                val w = view.width.toFloat()
+                val h = view.height.toFloat()
+                if (w <= 0f || h <= 0f) return false
+                if (g == G.NONE) {
+                    g = when {
+                        abs(dx) > abs(dy) -> G.SEEK
+                        e1.x < w / 2f -> G.BRIGHT
+                        else -> G.VOLUME
+                    }
+                    when (g) {
+                        G.BRIGHT -> brightness = currentBrightness()
+                        G.VOLUME -> volF = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
+                        G.SEEK -> {
+                            seekStart = player?.currentPosition ?: 0L
+                            seekTarget = seekStart
+                        }
+                        else -> {}
+                    }
+                }
+                when (g) {
+                    G.BRIGHT -> {
+                        brightness = (brightness + dy / (h * 0.8f)).coerceIn(0.02f, 1f)
+                        val lp = window.attributes
+                        lp.screenBrightness = brightness
+                        window.attributes = lp
+                        showLabel("☀ ${(brightness * 100).roundToInt()}%")
+                    }
+                    G.VOLUME -> {
+                        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        volF = (volF + dy / (h * 0.8f) * max).coerceIn(0f, max.toFloat())
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, volF.roundToInt(), 0)
+                        showLabel("🔊 ${volF.roundToInt()}/$max")
+                    }
+                    G.SEEK -> {
+                        val dur = player?.duration ?: 0L
+                        val limit = if (dur > 0) dur else Long.MAX_VALUE
+                        // layar penuh digeser = 90 detik
+                        seekTarget = (seekTarget - (dx * 90_000f / w).toLong()).coerceIn(0L, limit)
+                        val d = seekTarget - seekStart
+                        val sign = if (d >= 0) "+" else "-"
+                        showLabel("${Store.formatDuration(seekTarget)}  ($sign${Store.formatDuration(abs(d))})")
+                    }
+                    else -> {}
+                }
+                return true
+            }
+        })
     }
 
     @Suppress("DEPRECATION")
@@ -52,6 +169,52 @@ class PlayerActivity : ComponentActivity() {
         balance.right = audioPrefs.getFloat("r$r", 1f)
     }
 
+    private fun fmt(s: Float) = "${(s * 100).roundToInt() / 100f}x"
+
+    private fun currentBrightness(): Float {
+        val b = window.attributes.screenBrightness
+        if (b >= 0f) return b
+        return try {
+            Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f
+        } catch (e: Exception) {
+            0.5f
+        }
+    }
+
+    private fun showLabel(text: String) {
+        gestureLabel.text = text
+        gestureLabel.visibility = View.VISIBLE
+        gestureLabel.removeCallbacks(hideLabel)
+        gestureLabel.postDelayed(hideLabel, 800)
+    }
+
+    private fun endGesture() {
+        if (g == G.SEEK) player?.seekTo(seekTarget)
+        g = G.NONE
+    }
+
+    private fun pill(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        textSize = 16f
+        setPadding(28, 20, 28, 20)
+        setOnClickListener { onClick() }
+    }
+
+    private fun updateInfo(batt: Intent?) {
+        if (batt != null) {
+            val lvl = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            val st = batt.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+                st == BatteryManager.BATTERY_STATUS_FULL
+            if (lvl >= 0 && scale > 0) {
+                batteryText = "${if (charging) "⚡" else "🔋"} ${lvl * 100 / scale}%"
+            }
+        }
+        infoTv.text = "${DateFormat.getTimeFormat(this).format(Date())}   $batteryText"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -60,34 +223,87 @@ class PlayerActivity : ComponentActivity() {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             window.attributes = lp
         }
+        onBackPressedDispatcher.addCallback(this, backCb)
 
         view = PlayerView(this).apply {
             setShowSubtitleButton(true)
             controllerShowTimeoutMs = 3000
         }
-        balanceBtn = TextView(this).apply {
-            text = "🔊 L/R"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(32, 20, 32, 20)
-            setBackgroundColor(0x88000000.toInt())
-            setOnClickListener { showBalanceDialog() }
+        // Semua sentuhan di luar tombol kontrol ditangani di sini (tap, geser kecerahan/volume/seek)
+        view.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                endGesture()
+            }
+            true
         }
+
+        // Bar tombol kanan atas: kunci, kecepatan, level suara
+        bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0x88000000.toInt())
+        }
+        speedBtn = pill(fmt(speed)) { showSpeedDialog() }
+        bar.addView(pill("🔒") { lock() })
+        bar.addView(speedBtn)
+        bar.addView(pill("🔊 L/R") { showBalanceDialog() })
+
+        // Jam + baterai kiri atas
+        infoTv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(28, 20, 28, 20)
+            setBackgroundColor(0x88000000.toInt())
+        }
+
+        // Label gestur di tengah
+        gestureLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            setPadding(48, 28, 48, 28)
+            setBackgroundColor(0xAA000000.toInt())
+            visibility = View.GONE
+        }
+
+        // Tombol buka kunci (tahan untuk membuka)
+        unlockBtn = TextView(this).apply {
+            text = "🔓 Tahan untuk membuka kunci"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setPadding(48, 32, 48, 32)
+            setBackgroundColor(0xAA000000.toInt())
+            visibility = View.GONE
+            setOnLongClickListener { unlock(); true }
+        }
+
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
         val root = FrameLayout(this)
         root.addView(
             view,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         root.addView(
-            balanceBtn,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply { topMargin = 48; rightMargin = 48 }
+            bar,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END)
+                .apply { topMargin = 48; rightMargin = 48 }
+        )
+        root.addView(
+            infoTv,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
+                .apply { topMargin = 48; leftMargin = 48 }
+        )
+        root.addView(gestureLabel, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
+        root.addView(
+            unlockBtn,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = 96 }
         )
         setContentView(root)
+        updateInfo(null)
+
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { v ->
-            balanceBtn.visibility = v
+            bar.visibility = if (locked) View.GONE else v
+            if (!locked) infoTv.visibility = v
         })
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -103,6 +319,74 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    // ---------- Kunci layar ----------
+    private fun lock() {
+        locked = true
+        backCb.isEnabled = true
+        view.setUseController(false)
+        bar.visibility = View.GONE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED // kunci rotasi juga
+        showUnlock()
+    }
+
+    private fun unlock() {
+        locked = false
+        backCb.isEnabled = false
+        unlockBtn.removeCallbacks(hideUnlock)
+        unlockBtn.visibility = View.GONE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        view.setUseController(true)
+        bar.visibility = View.VISIBLE
+        infoTv.visibility = View.VISIBLE
+        view.showController()
+    }
+
+    private fun showUnlock() {
+        unlockBtn.visibility = View.VISIBLE
+        infoTv.visibility = View.VISIBLE
+        unlockBtn.removeCallbacks(hideUnlock)
+        unlockBtn.postDelayed(hideUnlock, 2500)
+    }
+
+    // ---------- Kecepatan ----------
+    private fun setSpeed(s: Float) {
+        val v = ((s.coerceIn(0.1f, 4f)) * 10).roundToInt() / 10f
+        speed = v
+        player?.setPlaybackSpeed(v)
+        speedBtn.text = fmt(v)
+    }
+
+    private fun showSpeedDialog() {
+        val cur = player?.playbackParameters?.speed ?: speed
+        val label = TextView(this).apply {
+            text = fmt(cur)
+            textSize = 30f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        fun change(d: Float) {
+            val base = player?.playbackParameters?.speed ?: speed
+            setSpeed(base + d)
+            label.text = fmt(speed)
+        }
+        val minus = Button(this).apply { text = "−0.1"; setOnClickListener { change(-0.1f) } }
+        val plus = Button(this).apply { text = "+0.1"; setOnClickListener { change(0.1f) } }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(24, 24, 24, 0)
+            addView(minus)
+            addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(plus)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Kecepatan putar")
+            .setView(row)
+            .setPositiveButton("Selesai", null)
+            .setNeutralButton("Normal 1.0x") { _, _ -> setSpeed(1f) }
+            .show()
+    }
+
     override fun onStart() {
         super.onStart()
         val uri = intent.data ?: run { finish(); return }
@@ -112,6 +396,15 @@ class PlayerActivity : ComponentActivity() {
         loadGains()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
             .registerDisplayListener(displayListener, null)
+
+        // Jam dan baterai: hanya aktif selama pemutar tampil (TIME_TICK = 1x per menit)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_TIME_TICK)
+        }
+        val sticky = ContextCompat.registerReceiver(this, infoReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiverOn = true
+        updateInfo(sticky)
 
         // MediaCodec = decoder hardware (HW acceleration) secara default; software hanya cadangan.
         val factory = object : DefaultRenderersFactory(this) {
@@ -129,9 +422,17 @@ class PlayerActivity : ComponentActivity() {
 
         val p = ExoPlayer.Builder(this, factory).build()
         view.player = p
+        p.addListener(object : Player.Listener {
+            // Ikut berubah kalau kecepatan diganti dari menu gear bawaan
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                speed = playbackParameters.speed
+                speedBtn.text = fmt(speed)
+            }
+        })
         p.setMediaItem(MediaItem.fromUri(uri))
         val pos = prefs.getLong(uri.toString(), 0L)
         if (pos > 0) p.seekTo(pos)
+        p.setPlaybackSpeed(speed)
         p.prepare()
         p.playWhenReady = true
         player = p
@@ -141,11 +442,24 @@ class PlayerActivity : ComponentActivity() {
         super.onStop()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
             .unregisterDisplayListener(displayListener)
+        if (receiverOn) {
+            unregisterReceiver(infoReceiver)
+            receiverOn = false
+        }
         val p = player ?: return
         val key = intent.data?.toString()
         if (key != null) {
-            val pos = if (p.playbackState == Player.STATE_ENDED) 0L else p.currentPosition
-            prefs.edit().putLong(key, pos).apply()
+            val ended = p.playbackState == Player.STATE_ENDED
+            val dur = p.duration
+            prefs.edit()
+                .putLong(key, if (ended) 0L else p.currentPosition)
+                .putLong("dur:$key", if (dur > 0) dur else 0L)
+                .putLong("last:$key", System.currentTimeMillis())
+                .putString(
+                    "name:$key",
+                    intent.getStringExtra("title") ?: intent.data?.lastPathSegment ?: "video"
+                )
+                .apply()
         }
         view.player = null
         p.release()
