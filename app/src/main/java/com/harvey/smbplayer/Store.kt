@@ -8,7 +8,14 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 
-data class Local(val id: Long, val uri: Uri, val name: String, val size: Long)
+data class Local(
+    val id: Long,
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    val folder: String = "",
+    val durationMs: Long = 0L
+)
 
 object Store {
     const val FOLDER = "Movies/SMBPlayer"
@@ -52,6 +59,42 @@ object Store {
             }
         }
         return out
+    }
+
+    /** Semua video di HP (butuh izin baca video). */
+    fun listAllVideos(c: Context): List<Local> {
+        val out = mutableListOf<Local>()
+        val col = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        c.contentResolver.query(
+            col,
+            arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.SIZE,
+                MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+                MediaStore.Video.Media.DURATION
+            ),
+            null, null,
+            "${MediaStore.Video.Media.DATE_ADDED} DESC"
+        )?.use { cur ->
+            while (cur.moveToNext()) {
+                val id = cur.getLong(0)
+                out += Local(
+                    id, ContentUris.withAppendedId(col, id),
+                    cur.getString(1) ?: "video", cur.getLong(2),
+                    cur.getString(3) ?: "", cur.getLong(4)
+                )
+            }
+        }
+        return out
+    }
+
+    fun formatDuration(ms: Long): String {
+        val s = ms / 1000
+        val h = s / 3600
+        val m = (s % 3600) / 60
+        val sec = s % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
     }
 
     fun delete(c: Context, l: Local) {
