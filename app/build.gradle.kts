@@ -15,6 +15,15 @@ android {
         versionCode = 1
         versionName = "1.0"
     }
+    // Kunci tanda tangan tetap: APK baru bisa dipasang di atas yang lama tanpa hapus aplikasi
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
     buildTypes {
         release { isMinifyEnabled = false }
     }
