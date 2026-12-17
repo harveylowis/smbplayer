@@ -34,11 +34,11 @@ object Store {
         if (Build.VERSION.SDK_INT >= 29) listMediaStore(c) else listLegacy(c)
 
     private fun listLegacy(c: Context): List<Local> =
-        legacyDir(c).listFiles()
-            ?.filter { it.isFile && isVideo(it.name) }
-            ?.sortedByDescending { it.lastModified() }
-            ?.map { Local(it.absolutePath.hashCode().toLong(), Uri.fromFile(it), it.name, it.length()) }
-            ?: emptyList()
+        legacyDir(c).walkTopDown()
+            .filter { it.isFile && isVideo(it.name) }
+            .sortedByDescending { it.lastModified() }
+            .map { Local(it.absolutePath.hashCode().toLong(), Uri.fromFile(it), it.name, it.length()) }
+            .toList()
 
     private fun listMediaStore(c: Context): List<Local> {
         val out = mutableListOf<Local>()
