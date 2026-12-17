@@ -18,6 +18,7 @@ import android.text.format.DateFormat
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -41,6 +42,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -54,6 +56,8 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private lateinit var view: PlayerView
     private lateinit var bar: LinearLayout
+    private lateinit var topLeft: LinearLayout
+    private lateinit var closeBtn: TextView
     private lateinit var speedBtn: TextView
     private lateinit var unlockBtn: TextView
     private lateinit var infoTv: TextView
@@ -62,12 +66,26 @@ class PlayerActivity : ComponentActivity() {
     private var speed = 1f
     private var locked = false
 
-    // gestur
+    // gestur geser
     private var g = G.NONE
     private var brightness = 0.5f
     private var volF = 0f
     private var seekStart = 0L
     private var seekTarget = 0L
+
+    // zoom (cubit) + geser gambar
+    private var zoomTarget: View? = null
+    private var zoom = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var scaling = false
+    private var ignoreRest = false
+
+    // posisi subtitle (tekan tahan lalu geser)
+    private var subFrac = 0f // fraksi tinggi layar; negatif = naik
+    private var moveSub = false
+    private var lastY = 0f
+    private var curY = 0f
 
     // jam & baterai
     private var batteryText = ""
@@ -79,7 +97,7 @@ class PlayerActivity : ComponentActivity() {
 
     private val hideUnlock = Runnable {
         unlockBtn.visibility = View.GONE
-        if (locked) infoTv.visibility = View.GONE
+        if (locked) topLeft.visibility = View.GONE
     }
     private val hideLabel = Runnable { gestureLabel.visibility = View.GONE }
 
@@ -100,6 +118,24 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private val scaleDetector by lazy {
+        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                scaling = true
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                setZoom(zoom * detector.scaleFactor)
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                scaling = false
+            }
+        })
+    }
+
     private val detector by lazy {
         GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -111,8 +147,28 @@ class PlayerActivity : ComponentActivity() {
                 return true
             }
 
+            // Tekan tahan di area subtitle, lalu geser naik/turun untuk memindahkan subtitle
+            override fun onLongPress(e: MotionEvent) {
+                if (locked) return
+                val h = view.height.toFloat()
+                if (h <= 0f) return
+                val subY = h * (0.90f + subFrac)
+                if (abs(e.y - subY) < h * 0.15f) {
+                    moveSub = true
+                    lastY = curY
+                    showLabel("↕ Geser untuk memindah subtitle")
+                }
+            }
+
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
                 if (locked || e1 == null) return false
+                // Sedang di-zoom: satu jari menggeser gambar
+                if (zoom > 1.01f) {
+                    panX -= dx
+                    panY -= dy
+                    applyZoom()
+                    return true
+                }
                 val w = view.width.toFloat()
                 val h = view.height.toFloat()
                 if (w <= 0f || h <= 0f) return false
@@ -196,6 +252,106 @@ class PlayerActivity : ComponentActivity() {
         g = G.NONE
     }
 
+    private fun applyZoom() {
+        val t = zoomTarget ?: return
+        val sw = t.width * zoom
+        val sh = t.height * zoom
+        val maxX = maxOf(0f, (sw - view.width) / 2f)
+        val maxY = maxOf(0f, (sh - view.height) / 2f)
+        panX = panX.coerceIn(-maxX, maxX)
+        panY = panY.coerceIn(-maxY, maxY)
+        t.pivotX = t.width / 2f
+        t.pivotY = t.height / 2f
+        t.scaleX = zoom
+        t.scaleY = zoom
+        t.translationX = panX
+        t.translationY = panY
+    }
+
+    /** Zoom bebas 25% - 500% (100% = pas di layar). */
+    private fun setZoom(z: Float, label: Boolean = true) {
+        zoom = z.coerceIn(0.25f, 5f)
+        applyZoom()
+        if (label) showLabel("🔍 ${(zoom * 100).roundToInt()}%")
+    }
+
+    private fun showZoomDialog() {
+        val label = TextView(this).apply {
+            textSize = 28f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        val sb = SeekBar(this).apply { max = 475 } // 25% .. 500%
+        fun refresh() {
+            val pct = (zoom * 100).roundToInt()
+            label.text = "$pct%"
+            sb.progress = (pct - 25).coerceIn(0, 475)
+        }
+        fun step(d: Int) {
+            val pct = ((zoom * 100).roundToInt() + d).coerceIn(25, 500)
+            setZoom(pct / 100f, false)
+            refresh()
+        }
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    setZoom((p + 25) / 100f, false)
+                    label.text = "${p + 25}%"
+                }
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        val minus = Button(this).apply { text = "−1%"; setOnClickListener { step(-1) } }
+        val plus = Button(this).apply { text = "+1%"; setOnClickListener { step(1) } }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(minus)
+            addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(plus)
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 0)
+            addView(row)
+            addView(sb)
+        }
+        refresh()
+        AlertDialog.Builder(this)
+            .setTitle("Ukuran video")
+            .setView(col)
+            .setPositiveButton("Selesai", null)
+            .setNeutralButton("100%") { _, _ -> setZoom(1f, false) }
+            .setNegativeButton("Isi layar") { _, _ ->
+                val t = zoomTarget
+                if (t != null && t.width > 0 && t.height > 0) {
+                    setZoom(maxOf(view.width.toFloat() / t.width, view.height.toFloat() / t.height), false)
+                }
+            }
+            .show()
+    }
+
+    private fun applySubtitleOffset() {
+        view.subtitleView?.translationY = subFrac * view.height
+    }
+
+    private fun moveSubtitle(dy: Float) {
+        val h = view.height.toFloat()
+        if (h <= 0f) return
+        subFrac = (subFrac + dy / h).coerceIn(-0.85f, 0.08f)
+        applySubtitleOffset()
+        showLabel("↕ Posisi subtitle")
+    }
+
+    private fun findFrame(v: View): View? {
+        if (v is AspectRatioFrameLayout) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) findFrame(v.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
     private fun pill(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
@@ -228,6 +384,7 @@ class PlayerActivity : ComponentActivity() {
             window.attributes = lp
         }
         onBackPressedDispatcher.addCallback(this, backCb)
+        subFrac = audioPrefs.getFloat("subfrac", 0f)
 
         view = PlayerView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -248,12 +405,57 @@ class PlayerActivity : ComponentActivity() {
             )
             setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.15f)
         }
-        // Semua sentuhan di luar tombol kontrol ditangani di sini (tap, geser kecerahan/volume/seek)
+        // Izinkan gambar yang di-zoom / subtitle yang digeser keluar dari kotak video (dipotong di tepi layar)
+        (findFrame(view) as? ViewGroup)?.clipChildren = false
+        zoomTarget = view.videoSurfaceView
+        view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyZoom()
+            applySubtitleOffset()
+        }
+
+        // Semua sentuhan di luar tombol kontrol ditangani di sini
         view.setOnTouchListener { _, ev ->
-            detector.onTouchEvent(ev)
-            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                endGesture()
+            curY = ev.y
+            val act = ev.actionMasked
+            val ending = act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL
+            if (act == MotionEvent.ACTION_DOWN) ignoreRest = false
+
+            if (locked) {
+                detector.onTouchEvent(ev)
+                return@setOnTouchListener true
             }
+
+            if (moveSub) {
+                if (act == MotionEvent.ACTION_MOVE) {
+                    moveSubtitle(ev.y - lastY)
+                    lastY = ev.y
+                } else if (ending) {
+                    moveSub = false
+                    audioPrefs.edit().putFloat("subfrac", subFrac).apply()
+                    detector.onTouchEvent(ev)
+                }
+                return@setOnTouchListener true
+            }
+
+            scaleDetector.onTouchEvent(ev)
+            if (scaling || ev.pointerCount > 1) {
+                if (!ignoreRest) {
+                    ignoreRest = true
+                    val c = MotionEvent.obtain(ev)
+                    c.action = MotionEvent.ACTION_CANCEL
+                    detector.onTouchEvent(c)
+                    c.recycle()
+                    g = G.NONE
+                }
+                return@setOnTouchListener true
+            }
+            if (ignoreRest) {
+                if (ending) ignoreRest = false
+                return@setOnTouchListener true
+            }
+
+            detector.onTouchEvent(ev)
+            if (ending) endGesture()
             true
         }
 
@@ -264,15 +466,23 @@ class PlayerActivity : ComponentActivity() {
         }
         speedBtn = pill(fmt(speed)) { showSpeedDialog() }
         bar.addView(pill("🔒") { lock() })
+        bar.addView(pill("🔍") { showZoomDialog() })
         bar.addView(speedBtn)
         bar.addView(pill("🔊 L/R") { showBalanceDialog() })
 
-        // Jam + baterai kiri atas
+        // Kiri atas: tombol tutup (✕) + jam + baterai
+        closeBtn = pill("✕") { finish() }.apply { textSize = 20f }
         infoTv = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 15f
-            setPadding(28, 20, 28, 20)
+            setPadding(8, 20, 28, 20)
+        }
+        topLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(0x88000000.toInt())
+            addView(closeBtn)
+            addView(infoTv)
         }
 
         // Label gestur di tengah
@@ -307,7 +517,7 @@ class PlayerActivity : ComponentActivity() {
                 .apply { topMargin = 48; rightMargin = 48 }
         )
         root.addView(
-            infoTv,
+            topLeft,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
                 .apply { topMargin = 48; leftMargin = 48 }
         )
@@ -322,7 +532,7 @@ class PlayerActivity : ComponentActivity() {
 
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { v ->
             bar.visibility = if (locked) View.GONE else v
-            if (!locked) infoTv.visibility = v
+            if (!locked) topLeft.visibility = v
         })
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -344,6 +554,7 @@ class PlayerActivity : ComponentActivity() {
         backCb.isEnabled = true
         view.setUseController(false)
         bar.visibility = View.GONE
+        closeBtn.visibility = View.GONE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED // kunci rotasi juga
         showUnlock()
     }
@@ -356,13 +567,14 @@ class PlayerActivity : ComponentActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         view.setUseController(true)
         bar.visibility = View.VISIBLE
-        infoTv.visibility = View.VISIBLE
+        closeBtn.visibility = View.VISIBLE
+        topLeft.visibility = View.VISIBLE
         view.showController()
     }
 
     private fun showUnlock() {
         unlockBtn.visibility = View.VISIBLE
-        infoTv.visibility = View.VISIBLE
+        topLeft.visibility = View.VISIBLE
         unlockBtn.removeCallbacks(hideUnlock)
         unlockBtn.postDelayed(hideUnlock, 2500)
     }
