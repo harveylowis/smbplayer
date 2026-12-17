@@ -205,6 +205,19 @@ fun Browser(cfg: Cfg, onChangeServer: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     val path = stack.joinToString("\\")
+    var destLabel by remember { mutableStateOf(DlPrefs.label(ctx)) }
+    val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+            }
+            DlPrefs.setTree(ctx, uri.toString())
+            destLabel = DlPrefs.label(ctx)
+        }
+    }
 
     LaunchedEffect(path, retry) {
         loading = true
@@ -235,6 +248,21 @@ fun Browser(cfg: Cfg, onChangeServer: () -> Unit) {
             TextButton(onClick = { retry++ }) { Text("↻") }
             TextButton(onClick = onChangeServer) { Text("Ganti PC") }
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Simpan ke: $destLabel",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 2
+            )
+            TextButton(onClick = { treePicker.launch(null) }) { Text("Ubah") }
+            if (DlPrefs.tree(ctx).isNotEmpty()) {
+                TextButton(onClick = {
+                    DlPrefs.setTree(ctx, "")
+                    destLabel = DlPrefs.label(ctx)
+                }) { Text("Default") }
+            }
+        }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         error?.let { Text("Gagal terhubung: $it", color = MaterialTheme.colorScheme.error) }
         LazyColumn(Modifier.fillMaxSize()) {
@@ -250,22 +278,15 @@ fun Browser(cfg: Cfg, onChangeServer: () -> Unit) {
                         Text(item.name, maxLines = 2)
                         if (!item.isDir) Text(Store.formatSize(item.size), style = MaterialTheme.typography.bodySmall)
                     }
-                    if (!item.isDir) {
-                        Button(onClick = {
-                            val full = (stack + item.name).joinToString("\\")
-                            val req = OneTimeWorkRequestBuilder<DownloadWorker>()
-                                .setInputData(workDataOf("path" to full, "name" to item.name, "size" to item.size))
-                                .setConstraints(
-                                    Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build()
-                                )
-                                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                                .addTag("dl")
-                                .addTag("n:${item.name}")
-                                .build()
-                            WorkManager.getInstance(ctx).enqueue(req)
-                            Toast.makeText(ctx, "Mulai mengunduh: ${item.name}", Toast.LENGTH_SHORT).show()
-                        }) { Text("Unduh") }
-                    }
+                    Button(onClick = {
+                        val full = (stack + item.name).joinToString("\\")
+                        enqueueDownload(ctx, full, item.name, item.size, item.isDir)
+                        Toast.makeText(
+                            ctx,
+                            if (item.isDir) "Mulai mengunduh folder: ${item.name}" else "Mulai mengunduh: ${item.name}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }) { Text(if (item.isDir) "Unduh folder" else "Unduh") }
                 }
             }
         }
