@@ -14,7 +14,8 @@ data class Local(
     val name: String,
     val size: Long,
     val folder: String = "",
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val dir: String = ""
 )
 
 object Store {
@@ -72,7 +73,8 @@ object Store {
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-                MediaStore.Video.Media.DURATION
+                MediaStore.Video.Media.DURATION,
+                MediaStore.Video.Media.DATA
             ),
             null, null,
             "${MediaStore.Video.Media.DATE_ADDED} DESC"
@@ -82,11 +84,19 @@ object Store {
                 out += Local(
                     id, ContentUris.withAppendedId(col, id),
                     cur.getString(1) ?: "video", cur.getLong(2),
-                    cur.getString(3) ?: "", cur.getLong(4)
+                    cur.getString(3) ?: "", cur.getLong(4), dirOf(cur.getString(5))
                 )
             }
         }
         return out
+    }
+
+    /** Folder relatif dari path file, mis. "DCIM/Camera". */
+    fun dirOf(data: String?): String {
+        if (data.isNullOrEmpty()) return ""
+        val rel = if (data.startsWith("/storage/emulated/0/")) data.removePrefix("/storage/emulated/0/")
+        else data.removePrefix("/storage/")
+        return rel.substringBeforeLast('/', "")
     }
 
     fun formatDuration(ms: Long): String {

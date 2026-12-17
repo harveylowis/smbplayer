@@ -32,7 +32,9 @@ android {
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
                 "META-INF/versions/**",
-                "META-INF/licenses/**"
+                "META-INF/licenses/**",
+                "META-INF/maven/**",
+                "META-INF/INDEX.LIST"
             )
             pickFirsts += setOf("META-INF/MANIFEST.MF")
         }
@@ -49,6 +51,7 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("androidx.media3:media3-exoplayer:1.5.0")
     implementation("androidx.media3:media3-ui:1.5.0")
-    implementation("com.hierynomus:smbj:0.13.0")
+    implementation("com.hierynomus:smbj:0.14.0")
+    implementation("com.rapid7.client:dcerpc:0.12.13")
     implementation("org.slf4j:slf4j-nop:2.0.16")
 }

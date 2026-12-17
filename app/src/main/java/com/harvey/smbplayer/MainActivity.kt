@@ -97,8 +97,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun App() {
     var tab by remember { mutableIntStateOf(0) }
-    val labels = listOf("Unduhan", "Jaringan", "Lokal", "Setelan")
-    val icons = listOf(Icons.Default.PlayArrow, Icons.Default.Search, Icons.Default.Home, Icons.Default.Settings)
+    val labels = listOf("Unduhan", "Jaringan", "Lokal")
+    val icons = listOf(Icons.Default.PlayArrow, Icons.Default.Search, Icons.Default.Home)
     Scaffold(bottomBar = {
         NavigationBar {
             labels.forEachIndexed { i, l ->
@@ -114,9 +114,8 @@ fun App() {
         Box(Modifier.padding(pad).statusBarsPadding()) {
             when (tab) {
                 0 -> LibraryTab()
-                1 -> NetworkTab(onSetup = { tab = 3 })
-                2 -> LocalTab()
-                else -> SettingsTab(onSaved = { tab = 1 })
+                1 -> NetworkTab()
+                else -> LocalTab()
             }
         }
     }
@@ -198,21 +197,7 @@ fun LibraryTab() {
 }
 
 @Composable
-fun NetworkTab(onSetup: () -> Unit) {
-    val ctx = LocalContext.current
-    val cfg = remember { Cfg.load(ctx) }
-    if (!cfg.isValid()) {
-        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Isi dulu alamat PC dan nama folder share di tab Setelan.")
-            Button(onClick = onSetup) { Text("Buka Setelan") }
-        }
-    } else {
-        Browser(cfg)
-    }
-}
-
-@Composable
-fun Browser(cfg: Cfg) {
+fun Browser(cfg: Cfg, onChangeServer: () -> Unit) {
     val ctx = LocalContext.current
     var stack by remember { mutableStateOf(listOf<String>()) }
     var entries by remember { mutableStateOf(listOf<SmbItem>()) }
@@ -247,7 +232,8 @@ fun Browser(cfg: Cfg) {
                 modifier = Modifier.weight(1f),
                 maxLines = 2
             )
-            TextButton(onClick = { retry++ }) { Text("Muat ulang") }
+            TextButton(onClick = { retry++ }) { Text("↻") }
+            TextButton(onClick = onChangeServer) { Text("Ganti PC") }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         error?.let { Text("Gagal terhubung: $it", color = MaterialTheme.colorScheme.error) }
@@ -339,6 +325,26 @@ fun playUri(ctx: Context, uri: Uri, title: String? = null) {
 }
 
 @Composable
+fun VideoRow(v: Local, showFolder: Boolean) {
+    val ctx = LocalContext.current
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable { playUri(ctx, v.uri, v.name) }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Thumb(v.uri)
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(v.name, maxLines = 2)
+            val meta = (if (showFolder) "${v.folder} · " else "") +
+                "${Store.formatSize(v.size)} · ${Store.formatDuration(v.durationMs)}"
+            Text(meta, style = MaterialTheme.typography.bodySmall)
+            ResumeBar(v.uri)
+        }
+    }
+}
+
+@Composable
 fun LocalTab() {
     val ctx = LocalContext.current
     val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO
@@ -360,10 +366,13 @@ fun LocalTab() {
     }
     var videos by remember { mutableStateOf(listOf<Local>()) }
     var query by remember { mutableStateOf("") }
+    var stack by remember { mutableStateOf(listOf<String>()) }
+    val cur = stack.joinToString("/")
 
     LaunchedEffect(granted) {
         if (granted) videos = withContext(Dispatchers.IO) { Store.listAllVideos(ctx) }
     }
+    BackHandler(enabled = stack.isNotEmpty() && query.isBlank()) { stack = stack.dropLast(1) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(
@@ -382,37 +391,63 @@ fun LocalTab() {
         }
         if (!granted) {
             Text(
-                "Beri izin supaya semua video di HP muncul di sini, atau pakai Pilih file untuk memilih satu per satu.",
+                "Beri izin supaya video di HP muncul di sini, atau pakai Pilih file untuk memilih satu per satu.",
                 modifier = Modifier.padding(vertical = 8.dp)
             )
             Button(onClick = { permLauncher.launch(perm) }) { Text("Izinkan akses video") }
+        } else if (query.isNotBlank()) {
+            // Hasil pencarian: daftar datar dari semua folder
+            val q = query.trim().lowercase()
+            val found = remember(videos, query) {
+                videos.filter { it.name.lowercase().contains(q) || it.dir.lowercase().contains(q) }
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(found, key = { it.id }) { v -> VideoRow(v, showFolder = true) }
+            }
         } else {
-            val shown = remember(videos, query) {
-                val q = query.trim().lowercase()
-                if (q.isEmpty()) videos
-                else videos.filter { it.name.lowercase().contains(q) || it.folder.lowercase().contains(q) }
+            val (folders, files) = remember(videos, cur) {
+                val prefix = if (cur.isEmpty()) "" else "$cur/"
+                val counts = linkedMapOf<String, Int>()
+                val fl = mutableListOf<Local>()
+                for (v in videos) {
+                    if (v.dir == cur) {
+                        fl += v
+                    } else if (cur.isEmpty() || v.dir.startsWith(prefix)) {
+                        val rest = if (cur.isEmpty()) v.dir else v.dir.removePrefix(prefix)
+                        val first = rest.substringBefore('/')
+                        if (first.isNotEmpty()) counts[first] = (counts[first] ?: 0) + 1
+                    }
+                }
+                counts.toList().sortedWith { a, b -> naturalCompare(a.first, b.first) } to
+                    fl.sortedWith { a, b -> naturalCompare(a.name, b.name) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (stack.isNotEmpty()) {
+                    TextButton(onClick = { stack = stack.dropLast(1) }) { Text("⬆ Naik") }
+                }
+                Text(
+                    if (cur.isEmpty()) "Penyimpanan" else cur,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2
+                )
             }
             if (videos.isEmpty()) Text("Tidak ada video ditemukan.", modifier = Modifier.padding(vertical = 8.dp))
             LazyColumn(Modifier.fillMaxSize()) {
-                item { if (query.isBlank()) ContinueRow() }
-                items(shown, key = { it.id }) { v ->
+                if (cur.isEmpty()) item { ContinueRow() }
+                items(folders, key = { "d:" + it.first }) { f ->
                     Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { playUri(ctx, v.uri, v.name) }
-                            .padding(vertical = 6.dp),
+                        Modifier.fillMaxWidth().clickable { stack = stack + f.first }.padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Thumb(v.uri)
-                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                            Text(v.name, maxLines = 2)
-                            Text(
-                                "${v.folder} · ${Store.formatSize(v.size)} · ${Store.formatDuration(v.durationMs)}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            ResumeBar(v.uri)
+                        Text("📁", Modifier.padding(end = 12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(f.first, maxLines = 2)
+                            Text("${f.second} video", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
+                items(files, key = { it.id }) { v -> VideoRow(v, showFolder = false) }
             }
         }
     }

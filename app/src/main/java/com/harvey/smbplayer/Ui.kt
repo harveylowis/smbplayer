@@ -202,3 +202,22 @@ fun ContinueRow() {
         }
     }
 }
+
+private val chunkRe = Regex("\\d+|\\D+")
+
+/** Urutan nama "alami": Episode 2 sebelum Episode 10. */
+fun naturalCompare(a: String, b: String): Int {
+    val x = chunkRe.findAll(a.lowercase()).map { it.value }.toList()
+    val y = chunkRe.findAll(b.lowercase()).map { it.value }.toList()
+    for (i in 0 until minOf(x.size, y.size)) {
+        val p = x[i]
+        val q = y[i]
+        val c = if (p[0].isDigit() && q[0].isDigit()) {
+            val pn = p.trimStart('0')
+            val qn = q.trimStart('0')
+            if (pn.length != qn.length) pn.length.compareTo(qn.length) else pn.compareTo(qn)
+        } else p.compareTo(q)
+        if (c != 0) return c
+    }
+    return x.size.compareTo(y.size)
+}

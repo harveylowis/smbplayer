@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.BatteryManager
@@ -40,7 +41,9 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import java.util.Date
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -218,6 +221,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setBackgroundDrawableResource(android.R.color.black) // sisi kiri/kanan hitam pekat
         if (Build.VERSION.SDK_INT >= 28) {
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -226,8 +230,23 @@ class PlayerActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, backCb)
 
         view = PlayerView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            setShutterBackgroundColor(Color.BLACK)
             setShowSubtitleButton(true)
             controllerShowTimeoutMs = 3000
+        }
+        // Subtitle: putih tebal, garis tepi hitam, tanpa kotak latar
+        view.subtitleView?.apply {
+            setApplyEmbeddedStyles(false)
+            setApplyEmbeddedFontSizes(false)
+            setStyle(
+                CaptionStyleCompat(
+                    Color.WHITE, Color.TRANSPARENT, Color.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK,
+                    Typeface.create("sans-serif-medium", Typeface.BOLD)
+                )
+            )
+            setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.15f)
         }
         // Semua sentuhan di luar tombol kontrol ditangani di sini (tap, geser kecerahan/volume/seek)
         view.setOnTouchListener { _, ev ->
@@ -277,7 +296,7 @@ class PlayerActivity : ComponentActivity() {
         }
 
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(
             view,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
