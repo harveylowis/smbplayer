@@ -56,6 +56,7 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private lateinit var view: PlayerView
     private lateinit var bar: LinearLayout
+    private lateinit var speedChips: LinearLayout
     private lateinit var topLeft: LinearLayout
     private lateinit var closeBtn: TextView
     private lateinit var speedBtn: TextView
@@ -224,8 +225,9 @@ class PlayerActivity : ComponentActivity() {
     // Level kiri/kanan disimpan terpisah untuk tiap arah rotasi layar
     private fun loadGains() {
         val r = rot()
-        balance.left = audioPrefs.getFloat("l$r", 1f)
-        balance.right = audioPrefs.getFloat("r$r", 1f)
+        // Kalau arah rotasi ini belum pernah diatur, pakai pengaturan terakhir (bukan 100/100)
+        balance.left = audioPrefs.getFloat("l$r", audioPrefs.getFloat("lastL", 1f))
+        balance.right = audioPrefs.getFloat("r$r", audioPrefs.getFloat("lastR", 1f))
     }
 
     private fun fmt(s: Float) = "${(s * 100).roundToInt() / 100f}x"
@@ -470,6 +472,18 @@ class PlayerActivity : ComponentActivity() {
         bar.addView(speedBtn)
         bar.addView(pill("🔊 L/R") { showBalanceDialog() })
 
+        // Jalan pintas kecepatan di kanan bawah (tanpa kecepatan di bawah 1x)
+        speedChips = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0x88000000.toInt())
+        }
+        for (sp in listOf(1f, 1.25f, 1.5f, 2f, 2.5f)) {
+            val chip = pill(fmt(sp)) { setSpeed(sp) }
+            chip.tag = sp
+            speedChips.addView(chip)
+        }
+        updateChips()
+
         // Kiri atas: tombol tutup (✕) + jam + baterai
         closeBtn = pill("✕") { finish() }.apply { textSize = 20f }
         infoTv = TextView(this).apply {
@@ -516,6 +530,12 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END)
                 .apply { topMargin = 48; rightMargin = 48 }
         )
+        val dp = resources.displayMetrics.density
+        root.addView(
+            speedChips,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.END)
+                .apply { bottomMargin = (110 * dp).toInt(); rightMargin = (16 * dp).toInt() }
+        )
         root.addView(
             topLeft,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
@@ -532,6 +552,7 @@ class PlayerActivity : ComponentActivity() {
 
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { v ->
             bar.visibility = if (locked) View.GONE else v
+            speedChips.visibility = if (locked) View.GONE else v
             if (!locked) topLeft.visibility = v
         })
 
@@ -554,6 +575,7 @@ class PlayerActivity : ComponentActivity() {
         backCb.isEnabled = true
         view.setUseController(false)
         bar.visibility = View.GONE
+        speedChips.visibility = View.GONE
         closeBtn.visibility = View.GONE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED // kunci rotasi juga
         showUnlock()
@@ -567,6 +589,7 @@ class PlayerActivity : ComponentActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         view.setUseController(true)
         bar.visibility = View.VISIBLE
+        speedChips.visibility = View.VISIBLE
         closeBtn.visibility = View.VISIBLE
         topLeft.visibility = View.VISIBLE
         view.showController()
@@ -581,10 +604,20 @@ class PlayerActivity : ComponentActivity() {
 
     // ---------- Kecepatan ----------
     private fun setSpeed(s: Float) {
-        val v = ((s.coerceIn(0.1f, 4f)) * 10).roundToInt() / 10f
+        val v = ((s.coerceIn(1f, 4f)) * 10).roundToInt() / 10f
         speed = v
         player?.setPlaybackSpeed(v)
         speedBtn.text = fmt(v)
+        updateChips()
+    }
+
+    private fun updateChips() {
+        if (!::speedChips.isInitialized) return
+        for (i in 0 until speedChips.childCount) {
+            val c = speedChips.getChildAt(i) as TextView
+            val s = c.tag as Float
+            c.setTextColor(if (abs(s - speed) < 0.001f) Color.YELLOW else Color.WHITE)
+        }
     }
 
     private fun showSpeedDialog() {
@@ -656,8 +689,13 @@ class PlayerActivity : ComponentActivity() {
         p.addListener(object : Player.Listener {
             // Ikut berubah kalau kecepatan diganti dari menu gear bawaan
             override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                if (playbackParameters.speed < 1f) {
+                    p.setPlaybackSpeed(1f) // tidak ada slow down
+                    return
+                }
                 speed = playbackParameters.speed
                 speedBtn.text = fmt(speed)
+                updateChips()
             }
         })
         p.setMediaItem(MediaItem.fromUri(uri))
@@ -733,11 +771,11 @@ class PlayerActivity : ComponentActivity() {
         }
         slider("Kiri", balance.left) {
             balance.left = it
-            audioPrefs.edit().putFloat("l$r", it).apply()
+            audioPrefs.edit().putFloat("l$r", it).putFloat("lastL", it).apply()
         }
         slider("Kanan", balance.right) {
             balance.right = it
-            audioPrefs.edit().putFloat("r$r", it).apply()
+            audioPrefs.edit().putFloat("r$r", it).putFloat("lastR", it).apply()
         }
         AlertDialog.Builder(this)
             .setTitle("Level suara (${describe(r)})")
@@ -746,7 +784,8 @@ class PlayerActivity : ComponentActivity() {
             .setNeutralButton("Reset") { _, _ ->
                 balance.left = 1f
                 balance.right = 1f
-                audioPrefs.edit().putFloat("l$r", 1f).putFloat("r$r", 1f).apply()
+                audioPrefs.edit().putFloat("l$r", 1f).putFloat("r$r", 1f)
+                    .putFloat("lastL", 1f).putFloat("lastR", 1f).apply()
             }
             .show()
     }
