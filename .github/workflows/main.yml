@@ -17,7 +17,9 @@ jobs:
           gradle-version: 8.10.2
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Rename APK
+        run: mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/VideoPlayer.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: SMBPlayer-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: VideoPlayer
+          path: app/build/outputs/apk/debug/VideoPlayer.apk
