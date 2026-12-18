@@ -135,7 +135,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
             }
-            if (locked) thinTrack.postDelayed(this, 500)
+            if (locked && thinTrack.visibility == View.VISIBLE) thinTrack.postDelayed(this, 500)
         }
     }
 
@@ -197,7 +197,11 @@ class PlayerActivity : ComponentActivity() {
 
     private val hideUnlock = Runnable {
         unlockBtn.visibility = View.GONE
-        if (locked) topLeft.visibility = View.GONE
+        if (locked) {
+            topLeft.visibility = View.GONE
+            thinTrack.removeCallbacks(thinTick)
+            thinTrack.visibility = View.GONE
+        }
     }
     private val hideLabel = Runnable { gestureLabel.visibility = View.GONE }
 
@@ -829,9 +833,6 @@ class PlayerActivity : ComponentActivity() {
         bar.visibility = View.GONE
         speedChips.visibility = View.GONE
         closeBtn.visibility = View.GONE
-        thinTrack.visibility = View.VISIBLE
-        thinTrack.removeCallbacks(thinTick)
-        thinTrack.post(thinTick)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED // kunci rotasi juga
         showUnlock()
     }
@@ -855,6 +856,10 @@ class PlayerActivity : ComponentActivity() {
     private fun showUnlock() {
         unlockBtn.visibility = View.VISIBLE
         topLeft.visibility = View.VISIBLE
+        // bar progres tipis muncul bersama tulisan ini, lalu hilang bersamanya
+        thinTrack.visibility = View.VISIBLE
+        thinTrack.removeCallbacks(thinTick)
+        thinTrack.post(thinTick)
         unlockBtn.removeCallbacks(hideUnlock)
         unlockBtn.postDelayed(hideUnlock, 2500)
     }
@@ -928,7 +933,6 @@ class PlayerActivity : ComponentActivity() {
         updateInfo(sticky)
 
         createPlayer(uri, prefs.getLong(uri.toString(), 0L), true)
-        if (locked) thinTrack.post(thinTick)
     }
 
     private fun createPlayer(uri: Uri, startPos: Long, play: Boolean) {
