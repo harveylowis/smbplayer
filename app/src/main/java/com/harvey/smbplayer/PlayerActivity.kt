@@ -17,6 +17,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.SystemClock
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.style.BackgroundColorSpan
@@ -1018,13 +1019,27 @@ class PlayerActivity : ComponentActivity() {
                 .putLong("last:$key", System.currentTimeMillis())
                 .putString(
                     "name:$key",
-                    intent.getStringExtra("title") ?: intent.data?.lastPathSegment ?: "video"
+                    intent.getStringExtra("title") ?: displayNameOf(intent.data) ?: "video"
                 )
                 .apply()
         }
         view.player = null
         p.release()
         player = null
+    }
+
+    /** Nama file untuk daftar "Lanjut nonton" saat dibuka dari aplikasi lain (Buka dengan). */
+    private fun displayNameOf(uri: Uri?): String? {
+        if (uri == null) return null
+        if (uri.scheme == "content") {
+            try {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) return c.getString(0)
+                }
+            } catch (e: Exception) {
+            }
+        }
+        return uri.lastPathSegment
     }
 
     private fun describe(r: Int) = when (r) {
