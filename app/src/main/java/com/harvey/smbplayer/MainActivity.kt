@@ -1,11 +1,14 @@
 package com.harvey.smbplayer
 
 import android.Manifest
+import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -13,6 +16,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -346,21 +350,23 @@ fun playUri(ctx: Context, uri: Uri, title: String? = null) {
 }
 
 @Composable
-fun VideoRow(v: Local, showFolder: Boolean) {
+fun VideoRow(v: Local, showFolder: Boolean, onDelete: (Local) -> Unit) {
     val ctx = LocalContext.current
-    Row(
-        Modifier.fillMaxWidth()
-            .clickable { playUri(ctx, v.uri, v.name) }
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Thumb(v.uri)
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(v.name, maxLines = 2)
-            val meta = (if (showFolder) "${v.folder} · " else "") +
-                "${Store.formatSize(v.size)} · ${Store.formatDuration(v.durationMs)}"
-            Text(meta, style = MaterialTheme.typography.bodySmall)
-            ResumeBar(v.uri)
+    SwipeRevealRow(onDelete = { onDelete(v) }) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable { playUri(ctx, v.uri, v.name) }
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Thumb(v.uri)
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(v.name, maxLines = 2)
+                val meta = (if (showFolder) "${v.folder} · " else "") +
+                    "${Store.formatSize(v.size)} · ${Store.formatDuration(v.durationMs)}"
+                Text(meta, style = MaterialTheme.typography.bodySmall)
+                ResumeBar(v.uri)
+            }
         }
     }
 }
@@ -389,6 +395,52 @@ fun LocalTab() {
     var query by remember { mutableStateOf("") }
     var stack by remember { mutableStateOf(listOf<String>()) }
     val cur = stack.joinToString("/")
+
+    // ---- Hapus file (geser baris ke kiri) ----
+    var pendingDelete by remember { mutableStateOf<Local?>(null) }
+    fun removed(v: Local) {
+        videos = videos.filterNot { it.id == v.id }
+        ResumeStore.clear(ctx, v.uri)
+        Toast.makeText(ctx, "Dihapus: ${v.name}", Toast.LENGTH_SHORT).show()
+    }
+    val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        val v = pendingDelete
+        pendingDelete = null
+        if (v != null && res.resultCode == Activity.RESULT_OK) {
+            if (Build.VERSION.SDK_INT == 29) {
+                try {
+                    ctx.contentResolver.delete(v.uri, null, null)
+                } catch (e: Exception) {
+                }
+            }
+            removed(v)
+        }
+    }
+    fun requestDelete(v: Local) {
+        try {
+            ctx.contentResolver.delete(v.uri, null, null) // file milik aplikasi sendiri: langsung terhapus
+            removed(v)
+        } catch (e: SecurityException) {
+            // File milik aplikasi lain: Android meminta persetujuan Anda lewat dialog sistem
+            val sender = try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    MediaStore.createDeleteRequest(ctx.contentResolver, listOf(v.uri)).intentSender
+                } else if (Build.VERSION.SDK_INT == 29 && e is RecoverableSecurityException) {
+                    e.userAction.actionIntent.intentSender
+                } else null
+            } catch (e2: Exception) {
+                null
+            }
+            if (sender != null) {
+                pendingDelete = v
+                deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            } else {
+                Toast.makeText(ctx, "Tidak bisa menghapus file ini", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Gagal menghapus: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     LaunchedEffect(granted) {
         if (granted) videos = withContext(Dispatchers.IO) { Store.listAllVideos(ctx) }
@@ -423,7 +475,7 @@ fun LocalTab() {
                 videos.filter { it.name.lowercase().contains(q) || it.dir.lowercase().contains(q) }
             }
             LazyColumn(Modifier.fillMaxSize()) {
-                items(found, key = { it.id }) { v -> VideoRow(v, showFolder = true) }
+                items(found, key = { it.id }) { v -> VideoRow(v, showFolder = true, onDelete = { requestDelete(it) }) }
             }
         } else {
             val (folders, files) = remember(videos, cur) {
@@ -468,7 +520,7 @@ fun LocalTab() {
                         }
                     }
                 }
-                items(files, key = { it.id }) { v -> VideoRow(v, showFolder = false) }
+                items(files, key = { it.id }) { v -> VideoRow(v, showFolder = false, onDelete = { requestDelete(it) }) }
             }
         }
     }
