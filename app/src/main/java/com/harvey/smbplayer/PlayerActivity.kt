@@ -10,8 +10,11 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
+import android.media.MediaCodecList
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
 import android.os.Bundle
 import android.provider.Settings
 import android.text.format.DateFormat
@@ -40,7 +43,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
@@ -66,6 +71,29 @@ class PlayerActivity : ComponentActivity() {
     private var balance = BalanceProcessor()
     private var speed = 1f
     private var locked = false
+
+    // orientasi manual (tidak ikut auto-rotate)
+    private var orient = 0
+    private val orientNames = arrayOf("Landscape", "Landscape terbalik", "Portrait", "Otomatis (ikut sensor)")
+    private val orientModes = intArrayOf(
+        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+        ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+        ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    )
+
+    // pemakaian baterai selama sesi nonton
+    private var baseLevel = -1
+    private var curLevel = -1
+    private var baseCharge = -1L
+    private var baseTime = 0L
+    private var chargingNow = false
+    private val bm by lazy { getSystemService(Context.BATTERY_SERVICE) as BatteryManager }
+
+    // decoder: 0 = otomatis, 1 = hardware saja, 2 = software saja
+    private var decMode = 0
+    private var decoderName = ""
+    private lateinit var decBtn: TextView
 
     // gestur geser
     private var g = G.NONE
@@ -367,13 +395,117 @@ class PlayerActivity : ComponentActivity() {
             val lvl = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
             val st = batt.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            val charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+            chargingNow = st == BatteryManager.BATTERY_STATUS_CHARGING ||
                 st == BatteryManager.BATTERY_STATUS_FULL
             if (lvl >= 0 && scale > 0) {
-                batteryText = "${if (charging) "⚡" else "🔋"} ${lvl * 100 / scale}%"
+                curLevel = lvl * 100 / scale
+                batteryText = "${if (chargingNow) "⚡" else "🔋"} $curLevel%"
             }
         }
-        infoTv.text = "${DateFormat.getTimeFormat(this).format(Date())}   $batteryText"
+        val mins = (SystemClock.elapsedRealtime() - baseTime) / 60000
+        val usage = if (chargingNow) {
+            "mengisi daya"
+        } else {
+            val dPct = if (baseLevel >= 0 && curLevel >= 0) maxOf(0, baseLevel - curLevel) else 0
+            val cc = chargeCounter()
+            val mah = if (baseCharge > 0 && cc > 0) maxOf(0L, (baseCharge - cc) / 1000) else -1L
+            "▼$dPct%" + if (mah >= 0) " · $mah mAh" else ""
+        }
+        infoTv.text = "${DateFormat.getTimeFormat(this).format(Date())}   $batteryText\n$mins mnt · $usage"
+    }
+
+    /** Sisa muatan baterai dalam µAh; -1 kalau HP tidak menyediakan. */
+    private fun chargeCounter(): Long {
+        val v = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+        return if (v == Long.MIN_VALUE || v <= 0L) -1L else v
+    }
+
+    private fun initBatteryBaseline() {
+        baseTime = SystemClock.elapsedRealtime()
+        baseCharge = chargeCounter()
+        val st = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        if (st != null) {
+            val lvl = st.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = st.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            if (lvl >= 0 && scale > 0) {
+                baseLevel = lvl * 100 / scale
+                curLevel = baseLevel
+            }
+        }
+    }
+
+    // ---------- Orientasi manual ----------
+    private fun applyOrientation() {
+        requestedOrientation = orientModes[orient.coerceIn(0, orientModes.size - 1)]
+    }
+
+    private fun showOrientDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Orientasi layar")
+            .setSingleChoiceItems(orientNames, orient) { d, which ->
+                orient = which
+                audioPrefs.edit().putInt("orient", which).apply()
+                applyOrientation()
+                d.dismiss()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    // ---------- Decoder hardware / software ----------
+    private fun isHardware(name: String): Boolean {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val info = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.firstOrNull { it.name == name }
+                if (info != null) return info.isHardwareAccelerated
+            } catch (e: Exception) {
+            }
+        }
+        val n = name.lowercase()
+        return !(n.startsWith("omx.google.") || n.startsWith("c2.android.") ||
+            n.startsWith("c2.google.") || n.contains(".sw."))
+    }
+
+    private fun updateDecBtn() {
+        if (!::decBtn.isInitialized) return
+        if (decoderName.isEmpty()) {
+            decBtn.text = "…"
+            decBtn.setTextColor(Color.WHITE)
+        } else {
+            val hw = isHardware(decoderName)
+            decBtn.text = if (hw) "HW" else "SW"
+            decBtn.setTextColor(if (hw) 0xFF66FF66.toInt() else 0xFFFFAA33.toInt())
+        }
+    }
+
+    private fun showDecoderDialog() {
+        val names = arrayOf("Otomatis (hardware dulu, software cadangan)", "Hardware saja", "Software saja")
+        val cur = if (decoderName.isEmpty()) "belum aktif"
+        else "$decoderName (${if (isHardware(decoderName)) "HW" else "SW"})"
+        AlertDialog.Builder(this)
+            .setTitle("Decoder video: $cur")
+            .setSingleChoiceItems(names, decMode) { d, which ->
+                d.dismiss()
+                if (which != decMode) {
+                    decMode = which
+                    audioPrefs.edit().putInt("decmode", which).apply()
+                    restartPlayer()
+                }
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    private fun restartPlayer() {
+        val p = player ?: return
+        val uri = intent.data ?: return
+        val pos = p.currentPosition
+        val play = p.playWhenReady
+        view.player = null
+        p.release()
+        player = null
+        createPlayer(uri, pos, play)
+        showLabel("Decoder diganti, memuat ulang…")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -387,6 +519,10 @@ class PlayerActivity : ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this, backCb)
         subFrac = audioPrefs.getFloat("subfrac", 0f)
+        orient = audioPrefs.getInt("orient", 0)
+        decMode = audioPrefs.getInt("decmode", 0)
+        applyOrientation()
+        initBatteryBaseline()
 
         view = PlayerView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -468,8 +604,11 @@ class PlayerActivity : ComponentActivity() {
         }
         speedBtn = pill(fmt(speed)) { showSpeedDialog() }
         bar.addView(pill("🔒") { lock() })
+        bar.addView(pill("🔄") { showOrientDialog() })
         bar.addView(pill("🔍") { showZoomDialog() })
         bar.addView(speedBtn)
+        decBtn = pill("…") { showDecoderDialog() }
+        bar.addView(decBtn)
         bar.addView(pill("🔊 L/R") { showBalanceDialog() })
 
         // Jalan pintas kecepatan di kanan bawah (tanpa kecepatan di bawah 1x)
@@ -525,24 +664,30 @@ class PlayerActivity : ComponentActivity() {
             view,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        // Overlay tombol: diberi jarak dari notch. Video sendiri tetap penuh layar dan tepat di tengah.
+        val overlay = FrameLayout(this)
         root.addView(
+            overlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        overlay.addView(
             bar,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END)
                 .apply { topMargin = 48; rightMargin = 48 }
         )
         val dp = resources.displayMetrics.density
-        root.addView(
+        overlay.addView(
             speedChips,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.END)
                 .apply { bottomMargin = (110 * dp).toInt(); rightMargin = (16 * dp).toInt() }
         )
-        root.addView(
+        overlay.addView(
             topLeft,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
                 .apply { topMargin = 48; leftMargin = 48 }
         )
-        root.addView(gestureLabel, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
-        root.addView(
+        overlay.addView(gestureLabel, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
+        overlay.addView(
             unlockBtn,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
                 .apply { bottomMargin = 96 }
@@ -554,11 +699,12 @@ class PlayerActivity : ComponentActivity() {
             bar.visibility = if (locked) View.GONE else v
             speedChips.visibility = if (locked) View.GONE else v
             if (!locked) topLeft.visibility = v
+            if (v == View.VISIBLE) updateInfo(null)
         })
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         // Hindari video/kontrol tertutup notch (LG V50)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(overlay) { v, insets ->
             val c = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             v.setPadding(c.left, c.top, c.right, c.bottom)
             insets
@@ -586,7 +732,7 @@ class PlayerActivity : ComponentActivity() {
         backCb.isEnabled = false
         unlockBtn.removeCallbacks(hideUnlock)
         unlockBtn.visibility = View.GONE
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        applyOrientation()
         view.setUseController(true)
         bar.visibility = View.VISIBLE
         speedChips.visibility = View.VISIBLE
@@ -670,7 +816,24 @@ class PlayerActivity : ComponentActivity() {
         receiverOn = true
         updateInfo(sticky)
 
-        // MediaCodec = decoder hardware (HW acceleration) secara default; software hanya cadangan.
+        createPlayer(uri, prefs.getLong(uri.toString(), 0L), true)
+    }
+
+    private fun createPlayer(uri: Uri, startPos: Long, play: Boolean) {
+        val bal = balance
+        decoderName = ""
+        updateDecBtn()
+        val mode = decMode
+        // Pilihan decoder video: hardware saja / software saja / otomatis. Audio tidak disaring.
+        val selector = MediaCodecSelector { mimeType, secure, tunneling ->
+            val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
+            if (!mimeType.startsWith("video/")) all
+            else when (mode) {
+                1 -> all.filter { it.hardwareAccelerated }.ifEmpty { all }
+                2 -> all.filter { it.softwareOnly }.ifEmpty { all }
+                else -> all
+            }
+        }
         val factory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -682,6 +845,7 @@ class PlayerActivity : ComponentActivity() {
                 .setAudioProcessors(arrayOf<AudioProcessor>(bal))
                 .build()
         }
+        factory.setMediaCodecSelector(selector)
         factory.setEnableDecoderFallback(true)
 
         val p = ExoPlayer.Builder(this, factory).build()
@@ -698,12 +862,23 @@ class PlayerActivity : ComponentActivity() {
                 updateChips()
             }
         })
+        // Decoder yang benar-benar dipakai (HW atau SW)
+        p.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                this@PlayerActivity.decoderName = decoderName
+                updateDecBtn()
+            }
+        })
         p.setMediaItem(MediaItem.fromUri(uri))
-        val pos = prefs.getLong(uri.toString(), 0L)
-        if (pos > 0) p.seekTo(pos)
+        if (startPos > 0) p.seekTo(startPos)
         p.setPlaybackSpeed(speed)
         p.prepare()
-        p.playWhenReady = true
+        p.playWhenReady = play
         player = p
     }
 
