@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.media.MediaCodecList
@@ -17,6 +18,10 @@ import android.os.Build
 import android.os.SystemClock
 import android.os.Bundle
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.util.TypedValue
 import android.text.format.DateFormat
 import android.view.GestureDetector
 import android.view.Gravity
@@ -26,6 +31,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -39,20 +45,26 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import androidx.media3.ui.TimeBar
 import java.util.Date
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 class PlayerActivity : ComponentActivity() {
@@ -94,6 +106,64 @@ class PlayerActivity : ComponentActivity() {
     private var decMode = 0
     private var decoderName = ""
     private lateinit var decBtn: TextView
+
+    // subtitle buatan sendiri: ukuran, warna tepi, tebal tepi
+    private lateinit var subText: OutlineTextView
+    private var subSize = 22
+    private var subBorderColor = Color.BLACK
+    private var subBorderPct = 100
+    private val borderColors = intArrayOf(
+        Color.BLACK, Color.WHITE, 0xFFFFD600.toInt(), 0xFFE53935.toInt(),
+        0xFF1E88E5.toInt(), 0xFF43A047.toInt(), 0xFFFB8C00.toInt(), 0xFF757575.toInt()
+    )
+
+    // bar tipis saat layar dikunci
+    private lateinit var thinTrack: FrameLayout
+    private lateinit var thinFill: View
+    private val thinTick = object : Runnable {
+        override fun run() {
+            val p = player
+            if (p != null) {
+                val d = p.duration
+                if (d > 0 && thinTrack.width > 0) {
+                    val w = (thinTrack.width * (p.currentPosition.toFloat() / d)).toInt().coerceIn(0, thinTrack.width)
+                    val lp = thinFill.layoutParams
+                    if (lp.width != w) {
+                        lp.width = w
+                        thinFill.layoutParams = lp
+                    }
+                }
+            }
+            if (locked) thinTrack.postDelayed(this, 500)
+        }
+    }
+
+    // frame video ikut berubah saat bar progres digeser
+    private var scrubWasPlaying = false
+    private var lastScrubSeek = 0L
+    private val scrubListener = object : TimeBar.OnScrubListener {
+        override fun onScrubStart(timeBar: TimeBar, position: Long) {
+            val p = player ?: return
+            scrubWasPlaying = p.playWhenReady
+            p.playWhenReady = false
+            p.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        }
+
+        override fun onScrubMove(timeBar: TimeBar, position: Long) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastScrubSeek >= 80) {
+                lastScrubSeek = now
+                player?.seekTo(position)
+            }
+        }
+
+        override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
+            val p = player ?: return
+            p.setSeekParameters(SeekParameters.EXACT)
+            if (!canceled) p.seekTo(position)
+            p.playWhenReady = scrubWasPlaying
+        }
+    }
 
     // gestur geser
     private var g = G.NONE
@@ -363,7 +433,18 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun applySubtitleOffset() {
-        view.subtitleView?.translationY = subFrac * view.height
+        val h = view.height
+        val lp = subText.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null) {
+            val bm = (0.06f * h).toInt()
+            if (lp.bottomMargin != bm) {
+                lp.bottomMargin = bm
+                subText.layoutParams = lp
+            }
+        }
+        subText.maxWidth = (view.width * 0.92f).toInt().coerceAtLeast(200)
+        subText.translationY = subFrac * h
+        view.subtitleView?.translationY = subFrac * h
     }
 
     private fun moveSubtitle(dy: Float) {
@@ -521,6 +602,9 @@ class PlayerActivity : ComponentActivity() {
         subFrac = audioPrefs.getFloat("subfrac", 0f)
         orient = audioPrefs.getInt("orient", 0)
         decMode = audioPrefs.getInt("decmode", 0)
+        subSize = audioPrefs.getInt("sub_size", 22)
+        subBorderColor = audioPrefs.getInt("sub_bcolor", Color.BLACK)
+        subBorderPct = audioPrefs.getInt("sub_bpct", 100)
         applyOrientation()
         initBatteryBaseline()
 
@@ -609,6 +693,7 @@ class PlayerActivity : ComponentActivity() {
         bar.addView(speedBtn)
         decBtn = pill("…") { showDecoderDialog() }
         bar.addView(decBtn)
+        bar.addView(pill("Aa") { showSubtitleDialog() })
         bar.addView(pill("🔊 L/R") { showBalanceDialog() })
 
         // Jalan pintas kecepatan di kanan bawah (tanpa kecepatan di bawah 1x)
@@ -658,6 +743,12 @@ class PlayerActivity : ComponentActivity() {
             setOnLongClickListener { unlock(); true }
         }
 
+        subText = OutlineTextView(this).apply {
+            visibility = View.GONE
+            setLineSpacing(0f, 1.05f)
+        }
+        applySubtitleStyle()
+
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(
@@ -665,6 +756,8 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         // Overlay tombol: diberi jarak dari notch. Video sendiri tetap penuh layar dan tepat di tengah.
+        // Subtitle teks digambar sendiri (tebal tepi bisa diatur); subtitle bergambar tetap lewat SubtitleView bawaan
+        root.addView(subText, FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         val overlay = FrameLayout(this)
         root.addView(
             overlay,
@@ -692,6 +785,18 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
                 .apply { bottomMargin = 96 }
         )
+        // Bar progres tipis (hanya tampil saat layar dikunci)
+        thinFill = View(this).apply { setBackgroundColor(Color.WHITE) }
+        thinTrack = FrameLayout(this).apply {
+            setBackgroundColor(0x55FFFFFF)
+            visibility = View.GONE
+            addView(thinFill, FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        root.addView(
+            thinTrack,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt(), Gravity.BOTTOM)
+        )
+        findTimeBar(view)?.addListener(scrubListener)
         setContentView(root)
         updateInfo(null)
 
@@ -723,6 +828,9 @@ class PlayerActivity : ComponentActivity() {
         bar.visibility = View.GONE
         speedChips.visibility = View.GONE
         closeBtn.visibility = View.GONE
+        thinTrack.visibility = View.VISIBLE
+        thinTrack.removeCallbacks(thinTick)
+        thinTrack.post(thinTick)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED // kunci rotasi juga
         showUnlock()
     }
@@ -736,6 +844,8 @@ class PlayerActivity : ComponentActivity() {
         view.setUseController(true)
         bar.visibility = View.VISIBLE
         speedChips.visibility = View.VISIBLE
+        thinTrack.removeCallbacks(thinTick)
+        thinTrack.visibility = View.GONE
         closeBtn.visibility = View.VISIBLE
         topLeft.visibility = View.VISIBLE
         view.showController()
@@ -817,6 +927,7 @@ class PlayerActivity : ComponentActivity() {
         updateInfo(sticky)
 
         createPlayer(uri, prefs.getLong(uri.toString(), 0L), true)
+        if (locked) thinTrack.post(thinTick)
     }
 
     private fun createPlayer(uri: Uri, startPos: Long, play: Boolean) {
@@ -874,6 +985,11 @@ class PlayerActivity : ComponentActivity() {
                 updateDecBtn()
             }
         })
+        p.addListener(object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                showCues(cueGroup.cues)
+            }
+        })
         p.setMediaItem(MediaItem.fromUri(uri))
         if (startPos > 0) p.seekTo(startPos)
         p.setPlaybackSpeed(speed)
@@ -886,6 +1002,7 @@ class PlayerActivity : ComponentActivity() {
         super.onStop()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
             .unregisterDisplayListener(displayListener)
+        thinTrack.removeCallbacks(thinTick)
         if (receiverOn) {
             unregisterReceiver(infoReceiver)
             receiverOn = false
@@ -915,6 +1032,150 @@ class PlayerActivity : ComponentActivity() {
         3 -> "landscape, speaker bawah di KIRI"
         2 -> "portrait terbalik"
         else -> "portrait"
+    }
+
+    // ---------- Subtitle ----------
+    private fun findTimeBar(v: View): DefaultTimeBar? {
+        if (v is DefaultTimeBar) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) findTimeBar(v.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun saveSub() {
+        audioPrefs.edit()
+            .putInt("sub_size", subSize)
+            .putInt("sub_bcolor", subBorderColor)
+            .putInt("sub_bpct", subBorderPct)
+            .apply()
+    }
+
+    private fun applySubtitleStyle() {
+        subText.setTextSize(TypedValue.COMPLEX_UNIT_SP, subSize.toFloat())
+        subText.setTextColor(Color.WHITE)
+        subText.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        subText.gravity = Gravity.CENTER_HORIZONTAL
+        val stroke = subText.textSize * 0.10f * subBorderPct / 100f
+        subText.strokeColor = subBorderColor
+        subText.strokeWidthPx = stroke
+        val pad = ceil(stroke).toInt() + 2
+        subText.setPadding(pad, pad / 2, pad, pad / 2)
+        subText.invalidate()
+    }
+
+    /** Tampilkan teks subtitle; subtitle bergambar (PGS/DVD) memakai SubtitleView bawaan. */
+    private fun showCues(cues: List<Cue>) {
+        val hasBitmap = cues.any { it.bitmap != null }
+        view.subtitleView?.visibility = if (hasBitmap) View.VISIBLE else View.GONE
+        val textCues = cues.filter { it.bitmap == null && !it.text.isNullOrEmpty() }
+        if (hasBitmap || textCues.isEmpty()) {
+            subText.visibility = View.GONE
+            return
+        }
+        val sb = SpannableStringBuilder()
+        for ((i, c) in textCues.withIndex()) {
+            if (i > 0) sb.append('\n')
+            sb.append(c.text)
+        }
+        // warna dari file dibuang supaya warna isi dan tepi mengikuti pengaturan
+        for (sp in sb.getSpans(0, sb.length, ForegroundColorSpan::class.java)) sb.removeSpan(sp)
+        for (sp in sb.getSpans(0, sb.length, BackgroundColorSpan::class.java)) sb.removeSpan(sp)
+        subText.text = sb
+        subText.visibility = View.VISIBLE
+    }
+
+    private fun showSubtitleDialog() {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 16, 48, 0)
+        }
+        fun slider(title: String, lo: Int, hi: Int, init: Int, unit: String, onChange: (Int) -> Unit) {
+            val tv = TextView(this).apply {
+                text = "$title: $init$unit"
+                setTextColor(Color.WHITE)
+                setPadding(0, 20, 0, 0)
+            }
+            val sb = SeekBar(this).apply {
+                this.max = hi - lo
+                progress = init - lo
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                        tv.text = "$title: ${p + lo}$unit"
+                        if (fromUser) onChange(p + lo)
+                    }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            col.addView(tv)
+            col.addView(sb)
+        }
+        slider("Ukuran huruf", 10, 50, subSize, "") {
+            subSize = it
+            saveSub()
+            applySubtitleStyle()
+        }
+        slider("Tebal tepi", 0, 200, subBorderPct, "%") {
+            subBorderPct = it
+            saveSub()
+            applySubtitleStyle()
+        }
+
+        val label = TextView(this).apply {
+            text = "Warna tepi"
+            setTextColor(Color.WHITE)
+            setPadding(0, 24, 0, 8)
+        }
+        col.addView(label)
+        val swatchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val swatches = ArrayList<TextView>()
+        fun refreshSwatches() {
+            for ((i, v) in swatches.withIndex()) v.text = if (borderColors[i] == subBorderColor) "✓" else ""
+        }
+        val sizePx = (40 * resources.displayMetrics.density).toInt()
+        for (c in borderColors) {
+            val sw = TextView(this).apply {
+                gravity = Gravity.CENTER
+                textSize = 18f
+                setTextColor(if (c == Color.WHITE || c == 0xFFFFD600.toInt()) Color.BLACK else Color.WHITE)
+                background = GradientDrawable().apply {
+                    setColor(c)
+                    setStroke(2, Color.GRAY)
+                    cornerRadius = 8f
+                }
+                setOnClickListener {
+                    subBorderColor = c
+                    saveSub()
+                    applySubtitleStyle()
+                    refreshSwatches()
+                }
+            }
+            swatches.add(sw)
+            swatchRow.addView(sw, LinearLayout.LayoutParams(sizePx, sizePx).apply { rightMargin = 12 })
+        }
+        refreshSwatches()
+        col.addView(HorizontalScrollView(this).apply { addView(swatchRow) })
+
+        // Contoh teks supaya perubahan langsung terlihat
+        subText.text = "Contoh subtitle"
+        subText.visibility = View.VISIBLE
+        val d = AlertDialog.Builder(this)
+            .setTitle("Subtitle")
+            .setView(col)
+            .setPositiveButton("Selesai", null)
+            .setNeutralButton("Reset") { _, _ ->
+                subSize = 22
+                subBorderColor = Color.BLACK
+                subBorderPct = 100
+                saveSub()
+                applySubtitleStyle()
+            }
+            .setOnDismissListener { showCues(player?.currentCues?.cues ?: emptyList()) }
+            .create()
+        d.window?.setGravity(Gravity.TOP) // dialog di atas supaya contoh subtitle di bawah tetap terlihat
+        d.window?.setDimAmount(0.1f)
+        d.show()
     }
 
     private fun showBalanceDialog() {
